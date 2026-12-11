@@ -72,6 +72,7 @@ class LumenAgent(Agent):
         self._hangup_task: asyncio.Task | None = None
         self._finalized = False
         self._last_user_id: str | None = None
+        self._last_user_text = ""
         self.outcome_path = None
         super().__init__(instructions=build_instructions(self.state, hindi_script))
 
@@ -167,6 +168,7 @@ class LumenAgent(Agent):
         if last is None or last.id == self._last_user_id:
             return chat_ctx
         self._last_user_id = last.id
+        self._last_user_text = last.text_content or ""
         self.state.user_turns += 1
         self.state.silence_count = 0
         lang = detect_language(last.text_content or "")
@@ -203,6 +205,7 @@ class LumenAgent(Agent):
                 verified=self.state.verified,
                 lang=self.state.language,
                 hindi_script=self.hindi_script,
+                user_text=self._last_user_text,
             )
             for ev in events:
                 self.state.guard_events.append(ev.as_dict())
@@ -565,7 +568,8 @@ class LumenAgent(Agent):
             deceased_reported: True only if they say the borrower has died.
         """
         st = self.state
-        st.set_outcome(Outcome.THIRD_PARTY)
+        if st.outcome is None:
+            st.set_outcome(Outcome.THIRD_PARTY)
         if deceased_reported:
             st.escalate_to_human = True
             st.note("third party reported the borrower has died")
@@ -589,6 +593,30 @@ class LumenAgent(Agent):
                 return None
         self._finish(line("third_party_close", self.sl))
         return None
+
+    @function_tool()
+    async def speaker_changed(
+        self,
+        context: RunContext,
+        who: Annotated[str, Field(description="Who is on the line now, in their words, like 'his wife'")],
+    ) -> str | None:
+        """Someone else has taken the phone from the verified borrower. Locks the loan details again.
+
+        Args:
+            who: Who is on the line now, in their words, like "his wife".
+        """
+        st = self.state
+        st.note(f"phone handed to someone else ({who}); details locked")
+        if not st.verified and st.stage in (Stage.IDENTIFY, Stage.VERIFY):
+            st.stage = Stage.THIRD_PARTY
+            await self._refresh()
+            return "Noted. Follow the third-party step."
+        st.verified = False
+        st.verify_attempts = 0
+        st.stage = Stage.THIRD_PARTY
+        await self._refresh()
+        return ("Noted. Details are locked again. Don't repeat anything said earlier in the call. Say you can "
+                "only discuss it with the account holder, and ask them to pass the phone back, or when to call.")
 
     @function_tool()
     async def stop_calling(self, context: RunContext) -> None:

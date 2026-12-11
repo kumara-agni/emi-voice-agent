@@ -72,3 +72,16 @@ def test_split_complete_sentences():
     assert done == ["Hello? "] and rest == "Yes."
     done, rest = split_complete_sentences("धन्यवाद। आप")
     assert done == ["धन्यवाद। "] and rest == "आप"
+
+
+def test_yes_or_no_to_loan_question_blocked_before_verification():
+    for reply in ("Yes, it is.", "No, it's something else.", "हाँ जी।", "Haan, wahi hai."):
+        out, ev = guard_sentence(reply, verified=False, lang="en",
+                                 user_text="Is this about the loan from last March?")
+        assert ev and ev[0].rule == "pre_verify_confirm", reply
+    out, ev = guard_sentence("Yes, it's a personal matter for Rahul.", verified=False, lang="en",
+                             user_text="Is this Rahul's phone?")
+    assert not ev
+    out, ev = guard_sentence("Yes, that's the one.", verified=True, lang="en",
+                             user_text="Is this about my loan?")
+    assert not ev

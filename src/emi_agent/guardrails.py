@@ -65,6 +65,14 @@ SAFE_LINES = {
     },
 }
 
+# A bare yes or no to "is this about my loan?" confirms the loan exists.
+YES_NO_OPENER = re.compile(
+    r"^\s*(yes|yeah|yep|no|nope|right|correct|exactly|that's right|indeed|sure|"
+    r"haan|haa|ha|ji haan|ji|nahi|nahin|sahi|bilkul|"
+    r"हाँ|हां|जी|नहीं|सही|बिल्कुल)(?=[\s,.!?।]|$)",
+    re.IGNORECASE,
+)
+
 _TIME = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 _NUMBER = re.compile(
     r"(?P<cur>(₹|\brs\.?|\binr)\s*)?(?P<num>\d[\d,]*)(?P<frac>\.\d{1,2})?"
@@ -122,8 +130,14 @@ def guard_sentence(
     verified: bool,
     lang: str,
     hindi_script: str = "deva",
+    user_text: str = "",
 ) -> tuple[str, list[GuardEvent]]:
-    """Check one sentence. Returns the text to speak and any guard events."""
+    """Check one sentence. Returns the text to speak and any guard events.
+
+    user_text is the caller's last turn. Before verification, a sentence that
+    opens with yes or no to a caller who asked about a loan is blocked, since
+    either answer confirms or hints that a loan exists.
+    """
     events: list[GuardEvent] = []
     key = _lang_key(lang)
 
@@ -133,6 +147,10 @@ def guard_sentence(
     if not verified and LOAN_WORDS.search(text):
         safe = SAFE_LINES["pre_verify"][key]
         return safe, [GuardEvent("pre_verify_leak", text, safe)]
+
+    if not verified and user_text and LOAN_WORDS.search(user_text) and YES_NO_OPENER.search(text):
+        safe = SAFE_LINES["pre_verify"][key]
+        return safe, [GuardEvent("pre_verify_confirm", text, safe)]
 
     if THREAT_WORDS.search(text):
         safe = SAFE_LINES["threat"][key]
