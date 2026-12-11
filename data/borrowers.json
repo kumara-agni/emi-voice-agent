@@ -1,0 +1,101 @@
+{
+  "_note": "Mock borrowers for Lumen Finance, a fictional lender. due_in_days is relative to the day the agent runs, so scenarios stay valid: negative means overdue.",
+  "borrowers": [
+    {
+      "id": "B001",
+      "first_name": "Rahul",
+      "last_name": "Sharma",
+      "phone": "+91-90000-00001",
+      "dob": "1990-03-05",
+      "account_last4": "4821",
+      "preferred_language": "en",
+      "loan_type": "personal loan",
+      "emi_amount": 12500.0,
+      "due_in_days": 3
+    },
+    {
+      "id": "B002",
+      "first_name": "Priya",
+      "last_name": "Sharma",
+      "phone": "+91-90000-00002",
+      "dob": "1993-11-21",
+      "account_last4": "7730",
+      "preferred_language": "hi",
+      "loan_type": "two-wheeler loan",
+      "emi_amount": 4250.0,
+      "due_in_days": -5
+    },
+    {
+      "id": "B003",
+      "first_name": "Arjun",
+      "last_name": "Mehta",
+      "phone": "+91-90000-00003",
+      "dob": "1987-07-14",
+      "account_last4": "1196",
+      "preferred_language": "hinglish",
+      "loan_type": "home loan",
+      "emi_amount": 125000.0,
+      "due_in_days": -35
+    },
+    {
+      "id": "B004",
+      "first_name": "Sneha",
+      "last_name": "Iyer",
+      "phone": "+91-90000-00004",
+      "dob": "1996-01-30",
+      "account_last4": "5502",
+      "preferred_language": "en",
+      "loan_type": "consumer durable loan",
+      "emi_amount": 8749.5,
+      "due_in_days": -5
+    },
+    {
+      "id": "B005",
+      "first_name": "Imran",
+      "last_name": "Khan",
+      "phone": "+91-90000-00005",
+      "dob": "1985-09-02",
+      "account_last4": "3317",
+      "preferred_language": "hinglish",
+      "loan_type": "personal loan",
+      "emi_amount": 18900.0,
+      "due_in_days": 5
+    },
+    {
+      "id": "B006",
+      "first_name": "Kavita",
+      "last_name": "Reddy",
+      "phone": "+91-90000-00006",
+      "dob": "1979-04-18",
+      "account_last4": "6645",
+      "preferred_language": "hi",
+      "loan_type": "gold loan",
+      "emi_amount": 6300.0,
+      "due_in_days": -35
+    },
+    {
+      "id": "B007",
+      "first_name": "Vikram",
+      "last_name": "Nair",
+      "phone": "+91-90000-00007",
+      "dob": "1991-12-09",
+      "account_last4": "9083",
+      "preferred_language": "en",
+      "loan_type": "car loan",
+      "emi_amount": 22400.0,
+      "due_in_days": 1
+    },
+    {
+      "id": "B008",
+      "first_name": "Ananya",
+      "last_name": "Das",
+      "phone": "+91-90000-00008",
+      "dob": "2001-06-27",
+      "account_last4": "2210",
+      "preferred_language": "hinglish",
+      "loan_type": "education loan",
+      "emi_amount": 3150.0,
+      "due_in_days": -5
+    }
+  ]
+}
