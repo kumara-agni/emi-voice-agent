@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import os
 import re
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Literal
 
 from livekit.agents import Agent, RunContext, function_tool, llm
@@ -21,6 +23,7 @@ from pydantic import Field
 from .borrowers import Borrower, check_identity
 from .dates import DateSlot, now_ist, resolve_callback, resolve_date, today_ist
 from .guardrails import guard_sentence, split_complete_sentences
+from .intent import ACT, CONFIRM, Bands
 from .lines import line, spell_digits
 from .prompts import LANGUAGE, build_instructions, speech_lang
 from .services import MockServices
@@ -39,6 +42,11 @@ HINGLISH_MARKERS = re.compile(
 )
 
 HOLD_SECONDS = 45.0  # how long a "one minute please" holds off the silence prompt
+
+Confidence = Annotated[float, Field(
+    ge=0.0, le=1.0,
+    description="How sure you are, 0 to 1, that this is what the caller means. Below 0.5 means you're guessing.",
+)]
 
 SlotKind = Literal["days_from_today", "weekday", "day_of_month", "month_end", "date", "unclear"]
 
@@ -64,6 +72,7 @@ class LumenAgent(Agent):
         *,
         hindi_script: str = "deva",
         voices: dict[str, str] | None = None,
+        bands: Bands | None = None,
     ) -> None:
         language = "en" if borrower.preferred_language == "en" else "hi"
         self.state = CallState(borrower=borrower, language=language)
@@ -77,6 +86,13 @@ class LumenAgent(Agent):
         self._last_user_text = ""
         self._hold_until = 0.0
         self.outcome_path = None
+        self.bands = bands or Bands.from_env()
+        self._pending_action: tuple[str, Callable[[], Awaitable[str | None]]] | None = None
+        self._unclear_counts: dict[str, int] = {}
+        self._confirm_asked: set[str] = set()
+        self._stt_lang: str | None = None
+        self._lang_streak = 0
+        self._lang_switch_turns = max(1, int(os.environ.get("LANG_SWITCH_TURNS", "1")))
         super().__init__(instructions=build_instructions(self.state, hindi_script))
 
     # --- helpers -----------------------------------------------------------
@@ -97,6 +113,56 @@ class LumenAgent(Agent):
         if not self.state.verified:
             return "Not allowed: the caller isn't verified yet. Follow the current step."
         return None
+
+    def _log_intent(self, intent: str, confidence: float | None, band: str, action: str, **extra) -> None:
+        entry = {
+            "turn": self.state.user_turns,
+            "stage": self.state.stage.value,
+            "intent": intent,
+            "confidence": confidence,
+            "band": band,
+            "action": action,
+        }
+        entry.update(extra)
+        self.state.intent_log.append(entry)
+
+    async def _gate(
+        self,
+        intent: str,
+        confidence: float | None,
+        run: Callable[[], Awaitable[str | None]],
+        confirm_text: str,
+    ) -> str | None:
+        """Act, ask one confirming question, or stay, by the confidence band.
+
+        Bounded: one confirm per intent, then one open question, then the safe
+        default, so the caller is never asked the same thing round and round.
+        """
+        band = self.bands.band(intent, confidence)
+        if band == ACT:
+            self._pending_action = None
+            self._unclear_counts.pop(intent, None)
+            self._log_intent(intent, confidence, band, "acted")
+            return await run()
+        if band == CONFIRM and intent not in self._confirm_asked:
+            self._confirm_asked.add(intent)
+            self._unclear_counts[intent] = self._unclear_counts.get(intent, 0) + 1
+            self._pending_action = (intent, run)
+            self._log_intent(intent, confidence, band, "confirm_asked")
+            self._say(confirm_text)
+            return None
+        n = self._unclear_counts.get(intent, 0) + 1
+        self._unclear_counts[intent] = n
+        self._pending_action = None
+        if n >= 3:
+            self._log_intent(intent, confidence, band, "safe_default")
+            self.state.escalate_to_human = True
+            self.state.note(f"unclear what the caller wants ({intent}); a person to follow up")
+            return ("Still not clear. Don't guess. Say a colleague will call to sort it out and ask what time "
+                    "suits them; if they give one, call schedule_callback.")
+        self._log_intent(intent, confidence, band, "ask_open")
+        return ("Not sure that's what they mean. Don't act yet. Ask one short open question about what they'd "
+                "like to do, in new words, not the same question again.")
 
     def _finish(self, final_line: str) -> None:
         """Say a last line, then hang up once it has played."""
@@ -161,6 +227,13 @@ class LumenAgent(Agent):
     async def on_enter(self) -> None:
         self._say(line("opening", self.sl, full_name=self.state.borrower.full_name))
 
+    def note_stt_language(self, tag: str | None) -> None:
+        """The entrypoint passes the STT language tag of each final transcript ("hi-IN", "en-IN")."""
+        if not tag:
+            return
+        tag = tag.lower()
+        self._stt_lang = "en" if tag.startswith("en") else ("hi" if tag.startswith("hi") else None)
+
     async def _observe_user(self, chat_ctx: llm.ChatContext) -> llm.ChatContext:
         """Count a new user turn and follow a language switch.
 
@@ -175,9 +248,19 @@ class LumenAgent(Agent):
         self.state.user_turns += 1
         self.state.silence_count = 0
         self._hold_until = 0.0
-        lang = detect_language(last.text_content or "")
+        text_lang = detect_language(last.text_content or "")
+        stt_lang, self._stt_lang = self._stt_lang, None
+        lang = text_lang
+        if text_lang and stt_lang and stt_lang != text_lang:
+            lang = None  # the two reads disagree, so one mixed word doesn't flip the call
         if not lang or lang == self.state.language:
+            self._lang_streak = 0
             return chat_ctx
+        self._lang_streak += 1
+        if self._lang_streak < self._lang_switch_turns:
+            return chat_ctx
+        self._lang_streak = 0
+        self._log_intent("language_switch", None, "signals", "acted", to=lang, stt=stt_lang, text=text_lang)
         self._set_language(lang)
         await self._refresh()
         key = "en" if lang == "en" else ("hi-latn" if self.hindi_script == "latn" else "hi-deva")
@@ -358,10 +441,18 @@ class LumenAgent(Agent):
     # --- tools: outcomes after verification --------------------------------
 
     @function_tool()
-    async def send_payment_link(self, context: RunContext) -> str | None:
-        """Send a payment link by SMS to the borrower's registered number. The tool speaks for you."""
+    async def send_payment_link(self, context: RunContext, confidence: Confidence) -> str | None:
+        """Send a payment link by SMS to the borrower's registered number. The tool speaks for you.
+
+        Args:
+            confidence: How sure you are, 0 to 1, that the caller wants to pay now.
+        """
         if err := self._require_verified():
             return err
+        return await self._gate("pay_now", confidence, lambda: self._send_link(context),
+                                line("confirm_link", self.sl))
+
+    async def _send_link(self, context: RunContext) -> str | None:
         b = self.state.borrower
         self._say(line("link_sending", self.sl))
         async with context.with_filler(line("link_slow", self.sl), delay=3.0):
@@ -385,6 +476,7 @@ class LumenAgent(Agent):
         self,
         context: RunContext,
         kind: SlotKind,
+        confidence: Confidence,
         days: int | None = None,
         weekday: str | None = None,
         which: Literal["coming", "next_week"] | None = None,
@@ -398,6 +490,7 @@ class LumenAgent(Agent):
 
         Args:
             kind: days_from_today ("tomorrow", "kal", "parson", "in a week"), weekday ("Friday", "agle shukravar"), day_of_month ("15 tareekh", "the fifth of next month"), month_end ("month end"), date (a full date), unclear ("salary day").
+            confidence: How sure you are, 0 to 1, that the caller is committing to pay on that day. "I'll try" or "maybe" is below 0.8.
             days: For days_from_today: 1 for tomorrow or kal, 2 for parson.
             weekday: For weekday: the day name, like "fri".
             which: For weekday: "coming" for the next such day, "next_week" for that day in next week (agle hafte).
@@ -419,7 +512,12 @@ class LumenAgent(Agent):
             return None
         if res.problem == "invalid" or res.date is None:
             return f"Couldn't work out that date ({res.note}). Ask the caller for the date again."
+        return await self._gate(
+            "promise", confidence, lambda: self._save_promise(res, amount_rupees),
+            line("confirm_promise", self.sl, date=speak_date(res.date, self.sl, today_ist())),
+        )
 
+    async def _save_promise(self, res, amount_rupees: int | None) -> str | None:
         st = self.state
         st.promise_to_pay_date = res.date
         st.set_outcome(Outcome.PROMISE_TO_PAY)
@@ -442,17 +540,23 @@ class LumenAgent(Agent):
     async def record_already_paid(
         self,
         context: RunContext,
+        confidence: Confidence,
         paid_on: Annotated[str, Field(description="When they say they paid, in their words")] = "",
         method: Annotated[str, Field(description="How they paid, if they said")] = "",
     ) -> str | None:
         """Record that the borrower says they have already paid.
 
         Args:
+            confidence: How sure you are, 0 to 1, that they say this month's EMI is already paid.
             paid_on: When they say they paid, in their words.
             method: How they paid, if they said.
         """
         if err := self._require_verified():
             return err
+        return await self._gate("already_paid", confidence, lambda: self._save_paid(paid_on, method),
+                                line("confirm_paid", self.sl))
+
+    async def _save_paid(self, paid_on: str, method: str) -> str | None:
         self.state.set_outcome(Outcome.ALREADY_PAID)
         self.state.note(f"says already paid; when: {paid_on or 'not said'}; how: {method or 'not said'}")
         self.state.stage = Stage.CLOSING
@@ -465,14 +569,20 @@ class LumenAgent(Agent):
         self,
         context: RunContext,
         summary: Annotated[str, Field(description="A few words on the situation, no sensitive detail")],
+        confidence: Confidence,
     ) -> str | None:
         """The borrower can't pay because of job loss, illness or money trouble. A person will call about options.
 
         Args:
             summary: A few words on the situation, without health or other sensitive detail.
+            confidence: How sure you are, 0 to 1, that they can't pay because of hardship.
         """
         if err := self._require_verified():
             return err
+        return await self._gate("hardship", confidence, lambda: self._save_hardship(summary),
+                                line("confirm_hardship", self.sl))
+
+    async def _save_hardship(self, summary: str) -> str | None:
         self.state.set_outcome(Outcome.HARDSHIP)
         self.state.note(f"hardship: {summary}")
         self.state.stage = Stage.CLOSING
@@ -485,14 +595,20 @@ class LumenAgent(Agent):
         self,
         context: RunContext,
         summary: Annotated[str, Field(description="What the caller disputes, in a few words")],
+        confidence: Confidence,
     ) -> str | None:
         """The borrower says it isn't their loan, the amount is wrong, or disputes it. The team will check and call back.
 
         Args:
             summary: What the caller disputes, in a few words.
+            confidence: How sure you are, 0 to 1, that they are disputing the loan or amount.
         """
         if err := self._require_verified():
             return err
+        return await self._gate("dispute", confidence, lambda: self._save_dispute(summary),
+                                line("confirm_dispute", self.sl))
+
+    async def _save_dispute(self, summary: str) -> str | None:
         self.state.set_outcome(Outcome.DISPUTE)
         self.state.note(f"dispute: {summary}")
         self.state.stage = Stage.CLOSING
@@ -525,6 +641,7 @@ class LumenAgent(Agent):
         self,
         context: RunContext,
         time_hhmm: Annotated[str, Field(description="24-hour time, like 18:30")],
+        confidence: Confidence,
         kind: SlotKind = "days_from_today",
         days: int | None = 0,
         weekday: str | None = None,
@@ -538,6 +655,7 @@ class LumenAgent(Agent):
 
         Args:
             time_hhmm: The time in 24-hour form, like 18:30.
+            confidence: How sure you are, 0 to 1, that they asked to be called back then.
             kind: How the day was said, as in record_promise. Use days_from_today with days=0 for today and 1 for tomorrow.
             days: For days_from_today.
             weekday: For weekday.
@@ -562,18 +680,26 @@ class LumenAgent(Agent):
             return None
         if not t.ok or t.when is None:
             return "Couldn't work out the time. Ask the caller what time suits them."
+        when = t.when
+        return await self._gate(
+            "callback", confidence, lambda: self._save_callback(when, reason),
+            line("confirm_callback", self.sl, date=speak_date(when.date(), self.sl, today_ist()),
+                 time=speak_time(when.time(), self.sl)),
+        )
 
+    async def _save_callback(self, when: dt.datetime, reason: str) -> str | None:
         st = self.state
-        st.callback_time = t.when
+        t_when = when
+        st.callback_time = t_when
         if st.outcome is None or st.outcome is Outcome.THIRD_PARTY:
             st.set_outcome(Outcome.CALLBACK_REQUESTED)
         if reason:
             st.note(f"callback: {reason}")
-        self.services.schedule_callback(st.borrower.id, t.when, reason)
+        self.services.schedule_callback(st.borrower.id, t_when, reason)
         self._finish(line(
             "callback_readback", self.sl,
-            date=speak_date(t.when.date(), self.sl, today_ist()),
-            time=speak_time(t.when.time(), self.sl),
+            date=speak_date(t_when.date(), self.sl, today_ist()),
+            time=speak_time(t_when.time(), self.sl),
         ))
         return None
 
@@ -651,8 +777,15 @@ class LumenAgent(Agent):
         self._say(line("hold_ok", self.sl))
 
     @function_tool()
-    async def stop_calling(self, context: RunContext) -> None:
-        """The caller asks you to stop calling or not to call again. Ends the call."""
+    async def stop_calling(self, context: RunContext, confidence: Confidence) -> str | None:
+        """The caller asks you to stop calling or not to call again. Ends the call.
+
+        Args:
+            confidence: How sure you are, 0 to 1, that they want no more calls (not just "not now").
+        """
+        return await self._gate("stop_calling", confidence, self._save_stop, line("confirm_stop", self.sl))
+
+    async def _save_stop(self) -> None:
         self.state.set_outcome(Outcome.DO_NOT_CALL_REQUESTED)
         self.state.note("asked not to be called again")
         self._finish(line("stop_close", self.sl))
@@ -688,6 +821,65 @@ class LumenAgent(Agent):
         st.note(f"wants a call in {language}")
         st.language = "en" if st.language == "en" else st.language
         self._finish(line("unsupported_language_close", self.sl, language=language))
+
+    @function_tool()
+    async def confirm_pending(
+        self,
+        context: RunContext,
+        confirmed: Annotated[bool, Field(description="True if the caller said yes to your confirming question")],
+    ) -> str | None:
+        """The caller answered the confirming question you just asked ("Just to check, ...").
+
+        Args:
+            confirmed: True for yes, False for no or not sure.
+        """
+        if self._pending_action is None:
+            return "Nothing is waiting for a yes. Carry on with the current step."
+        intent, run = self._pending_action
+        self._pending_action = None
+        if confirmed:
+            self._unclear_counts.pop(intent, None)
+            self._log_intent(intent, None, "confirm", "confirmed")
+            return await run()
+        self._log_intent(intent, None, "confirm", "declined")
+        return "They said no. Don't repeat the question. Ask one open question about what they'd like to do."
+
+    @function_tool()
+    async def switch_language(
+        self,
+        context: RunContext,
+        language: Literal["en", "hi"],
+        explicit: Annotated[bool, Field(description="True only if the caller asked for this language")],
+        confidence: Confidence,
+    ) -> str | None:
+        """The caller asked for, or has clearly moved to, English ("en") or Hindi/Hinglish ("hi").
+
+        Args:
+            language: "en" for English, "hi" for Hindi or Hinglish.
+            explicit: True only if they asked, like "Hindi mein baat karo" or "speak English please".
+            confidence: How sure you are, 0 to 1, that they want to carry on in that language.
+        """
+        if language == self.state.language:
+            return "Already in that language. Carry on."
+        disagree = self._stt_lang is not None and self._stt_lang != language
+        if explicit:
+            action = "acted"
+        elif disagree:
+            action = "kept_stt_disagrees"
+        elif self.bands.band("language_switch", confidence) == ACT:
+            action = "acted"
+        else:
+            action = "kept"
+        self._log_intent("language_switch", confidence, "explicit" if explicit else
+                         self.bands.band("language_switch", confidence), action,
+                         to=language, stt=self._stt_lang)
+        if action != "acted":
+            return "Keep the current language unless they ask for another. Carry on."
+        self._set_language(language)
+        self._lang_streak = 0
+        await self._refresh()
+        key = "en" if language == "en" else ("hi-latn" if self.hindi_script == "latn" else "hi-deva")
+        return "Switched. " + LANGUAGE[key]
 
     @function_tool()
     async def add_note(

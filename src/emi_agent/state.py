@@ -61,6 +61,7 @@ class CallState:
     user_turns: int = 0
     agent_turns: int = 0
     guard_events: list[dict] = field(default_factory=list)
+    intent_log: list[dict] = field(default_factory=list)
     started_at: float = field(default_factory=time.monotonic)
     started_wall: dt.datetime = field(default_factory=lambda: dt.datetime.now(dt.UTC))
     ended_at: float | None = None
@@ -107,4 +108,5 @@ class CallState:
             "duration_s": self.duration_s(),
             "started_at": self.started_wall.isoformat(),
             "guard_events": self.guard_events,
+            "intent_log": self.intent_log,
         }

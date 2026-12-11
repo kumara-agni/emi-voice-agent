@@ -111,6 +111,41 @@ LINES: dict[str, dict[str, str]] = {
         "hi": "मैं अब कॉल ख़त्म करती हूँ। अपना ध्यान रखिए।",
         "hi-latn": "Main ab call khatam karti hoon. Apna dhyan rakhiye.",
     },
+    "confirm_link": {
+        "en": "Just to check, shall I send the payment link to your registered number now?",
+        "hi": "बस पक्का कर लूँ, क्या मैं अभी आपके registered number पर payment link भेज दूँ?",
+        "hi-latn": "Bas pakka kar loon, kya main abhi aapke registered number par payment link bhej doon?",
+    },
+    "confirm_promise": {
+        "en": "Just to check, you'll pay on {date}?",
+        "hi": "बस पक्का कर लूँ, आप {date} को payment करेंगे?",
+        "hi-latn": "Bas pakka kar loon, aap {date} ko payment karenge?",
+    },
+    "confirm_paid": {
+        "en": "Just to check, you've already paid this month's EMI?",
+        "hi": "बस पक्का कर लूँ, आपने इस महीने की EMI भर दी है?",
+        "hi-latn": "Bas pakka kar loon, aapne is mahine ki EMI bhar di hai?",
+    },
+    "confirm_hardship": {
+        "en": "Would it help if someone from our team called you to talk through options?",
+        "hi": "क्या यह ठीक रहेगा कि हमारी टीम से कोई आपको कॉल करके विकल्प समझाए?",
+        "hi-latn": "Kya yeh theek rahega ki hamari team se koi aapko call karke options samjhaye?",
+    },
+    "confirm_dispute": {
+        "en": "Just to check, you'd like our team to look into this and call you back?",
+        "hi": "बस पक्का कर लूँ, आप चाहते हैं कि हमारी टीम इसे देखकर आपको कॉल करे?",
+        "hi-latn": "Bas pakka kar loon, aap chahte hain ki hamari team ise dekhkar aapko call kare?",
+    },
+    "confirm_callback": {
+        "en": "Just to check, shall someone call you on {date} at {time}?",
+        "hi": "बस पक्का कर लूँ, क्या आपको {date} {time} कॉल करें?",
+        "hi-latn": "Bas pakka kar loon, kya aapko {date} {time} call karein?",
+    },
+    "confirm_stop": {
+        "en": "Just to confirm, you'd like us to stop calling you?",
+        "hi": "बस पक्का कर लूँ, आप चाहते हैं कि हम आपको कॉल करना बंद कर दें?",
+        "hi-latn": "Bas pakka kar loon, aap chahte hain ki hum aapko call karna band kar dein?",
+    },
     "hold_ok": {
         "en": "Sure, take your time. I'll wait.",
         "hi": "जी, कोई जल्दी नहीं है। मैं लाइन पर हूँ।",
