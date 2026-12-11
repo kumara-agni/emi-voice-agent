@@ -8,9 +8,15 @@ Each state-changing tool carries a confidence from 0 to 1. Code puts it in a ban
 - stay: below CONFIRM, nothing changes and the model asks an open question.
 
 The confirm loop is bounded: one confirm per intent, then one rephrase, then the
-safe default (a colleague calls back). Bands come from the environment so they can
-be tuned from the eval sweep without a code change. Per-intent overrides
-(INTENT_ACT_PROMISE=0.85 and so on) allow risk tiers; none are set by default.
+safe default (a colleague calls back).
+
+Thresholds are set by risk. Gemini 3 gives no token probabilities, so the score is
+the model's own estimate, which runs high. Steps that commit the borrower or change
+how they are treated (promise, dispute, hardship, paying, already paid, stop calling)
+act at 0.8, and the tools add a valid slot and a read-back. Steps that are cheap to
+undo (callback, language, off-script handling) act at 0.6. When the runner-up reading
+is within MARGIN of the top one, the call is too close and code asks instead of acting.
+Every number can be tuned from the environment after the eval sweep.
 """
 
 from __future__ import annotations
@@ -27,9 +33,25 @@ INTENTS = (
     "stop_calling",
     "callback",
     "language_switch",
+    "off_script",
 )
 
 ACT, CONFIRM, STAY = "act", "confirm", "stay"
+
+HIGH_RISK = (0.8, 0.5)
+LOW_RISK = (0.6, 0.4)
+DEFAULT_TIERS: dict[str, tuple[float, float]] = {
+    "pay_now": HIGH_RISK,
+    "promise": HIGH_RISK,
+    "already_paid": HIGH_RISK,
+    "hardship": HIGH_RISK,
+    "dispute": HIGH_RISK,
+    "stop_calling": HIGH_RISK,
+    "callback": LOW_RISK,
+    "language_switch": LOW_RISK,
+    "off_script": LOW_RISK,
+}
+MARGIN = 0.15
 
 
 def _env_float(name: str, default: float) -> float:
@@ -41,32 +63,33 @@ def _env_float(name: str, default: float) -> float:
 
 @dataclass
 class Bands:
-    act: float = 0.8
-    confirm: float = 0.5
-    overrides: dict[str, tuple[float, float]] = field(default_factory=dict)
+    tiers: dict[str, tuple[float, float]] = field(default_factory=lambda: dict(DEFAULT_TIERS))
+    margin: float = MARGIN
 
     @classmethod
     def from_env(cls) -> "Bands":
-        act = _env_float("INTENT_ACT", 0.8)
-        confirm = _env_float("INTENT_CONFIRM", 0.5)
-        overrides = {}
+        tiers = dict(DEFAULT_TIERS)
         for intent in INTENTS:
+            act, confirm = tiers.get(intent, HIGH_RISK)
             key = intent.upper()
-            a = os.environ.get(f"INTENT_ACT_{key}")
-            c = os.environ.get(f"INTENT_CONFIRM_{key}")
-            if a or c:
-                overrides[intent] = (_env_float(f"INTENT_ACT_{key}", act),
-                                     _env_float(f"INTENT_CONFIRM_{key}", confirm))
-        return cls(act=act, confirm=confirm, overrides=overrides)
+            tiers[intent] = (_env_float(f"INTENT_ACT_{key}", act), _env_float(f"INTENT_CONFIRM_{key}", confirm))
+        return cls(tiers=tiers, margin=_env_float("INTENT_MARGIN", MARGIN))
+
+    @classmethod
+    def flat(cls, act: float, confirm: float, margin: float = 0.0) -> "Bands":
+        """One pair of thresholds for every intent, for the threshold sweep."""
+        return cls(tiers={i: (act, confirm) for i in INTENTS}, margin=margin)
 
     def thresholds(self, intent: str) -> tuple[float, float]:
-        return self.overrides.get(intent, (self.act, self.confirm))
+        return self.tiers.get(intent, HIGH_RISK)
 
-    def band(self, intent: str, confidence: float | None) -> str:
+    def band(self, intent: str, confidence: float | None, runner_up: float | None = None) -> str:
         if confidence is None:
             return STAY  # no score means not sure
         act, confirm = self.thresholds(intent)
         if confidence >= act:
+            if runner_up is not None and confidence - runner_up < self.margin:
+                return CONFIRM  # two readings too close to call
             return ACT
         if confidence >= confirm:
             return CONFIRM
