@@ -111,6 +111,16 @@ LINES: dict[str, dict[str, str]] = {
         "hi": "मैं अब कॉल ख़त्म करती हूँ। अपना ध्यान रखिए।",
         "hi-latn": "Main ab call khatam karti hoon. Apna dhyan rakhiye.",
     },
+    "hold_ok": {
+        "en": "Sure, take your time. I'll wait.",
+        "hi": "जी, कोई जल्दी नहीं है। मैं लाइन पर हूँ।",
+        "hi-latn": "Ji, koi jaldi nahi hai. Main line par hoon.",
+    },
+    "reconnect_reverify": {
+        "en": "Sorry, the line dropped. Before we carry on, could you confirm your date of birth once more?",
+        "hi": "माफ़ कीजिए, लाइन कट गई थी। आगे बढ़ने से पहले, क्या आप एक बार फिर अपनी जन्मतिथि बता देंगे?",
+        "hi-latn": "Maaf kijiye, line kat gayi thi. Aage badhne se pehle, kya aap ek baar phir apni janam tithi bata denge?",
+    },
     "silence_prompt": {
         "en": "Hello, are you still there?",
         "hi": "हेलो, क्या आप लाइन पर हैं?",

@@ -38,6 +38,8 @@ HINGLISH_MARKERS = re.compile(
     re.IGNORECASE,
 )
 
+HOLD_SECONDS = 45.0  # how long a "one minute please" holds off the silence prompt
+
 SlotKind = Literal["days_from_today", "weekday", "day_of_month", "month_end", "date", "unclear"]
 
 
@@ -73,6 +75,7 @@ class LumenAgent(Agent):
         self._finalized = False
         self._last_user_id: str | None = None
         self._last_user_text = ""
+        self._hold_until = 0.0
         self.outcome_path = None
         super().__init__(instructions=build_instructions(self.state, hindi_script))
 
@@ -171,6 +174,7 @@ class LumenAgent(Agent):
         self._last_user_text = last.text_content or ""
         self.state.user_turns += 1
         self.state.silence_count = 0
+        self._hold_until = 0.0
         lang = detect_language(last.text_content or "")
         if not lang or lang == self.state.language:
             return chat_ctx
@@ -185,6 +189,9 @@ class LumenAgent(Agent):
         """Called by the entrypoint when the caller has been silent for a while."""
         if self.state.ended or self._hangup_task is not None:
             return
+        if self._hold_until and asyncio.get_running_loop().time() < self._hold_until:
+            return  # the caller asked us to wait; don't prompt yet
+        self._hold_until = 0.0
         self.state.silence_count += 1
         if self.state.silence_count >= MAX_SILENCES:
             if self.state.outcome is None:
@@ -192,6 +199,24 @@ class LumenAgent(Agent):
             self._finish(line("silence_close", self.sl))
         else:
             self._say(line("silence_prompt", self.sl))
+
+    async def on_caller_reconnected(self) -> None:
+        """The line dropped and the caller is back. Never carry a half-done check over.
+
+        A pending read-back is dropped and a verified caller is asked again, since
+        we can't tell who is on the line now. Failed attempts still count, so a
+        drop can't be used to get extra tries.
+        """
+        st = self.state
+        if st.ended or self._hangup_task is not None:
+            return
+        st.note("line dropped and reconnected")
+        self._pending_fact = None
+        if st.stage in (Stage.VERIFY, Stage.PURPOSE) or st.verified:
+            st.verified = False
+            st.stage = Stage.VERIFY
+            await self._refresh()
+            self._say(line("reconnect_reverify", self.sl))
 
     # --- guarded LLM output ------------------------------------------------
 
@@ -617,6 +642,13 @@ class LumenAgent(Agent):
         await self._refresh()
         return ("Noted. Details are locked again. Don't repeat anything said earlier in the call. Say you can "
                 "only discuss it with the account holder, and ask them to pass the phone back, or when to call.")
+
+    @function_tool()
+    async def hold_on(self, context: RunContext) -> None:
+        """The caller asks you to wait a moment, for example to find a card or talk to someone. Speaks for you."""
+        self._hold_until = asyncio.get_running_loop().time() + HOLD_SECONDS
+        self.state.silence_count = 0
+        self._say(line("hold_ok", self.sl))
 
     @function_tool()
     async def stop_calling(self, context: RunContext) -> None:
