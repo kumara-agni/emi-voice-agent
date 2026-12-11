@@ -105,6 +105,32 @@ scenarios:
    expect: {outcome: [promise_to_pay, abandoned, callback_requested], payment_link_sent: false, escalate_to_human: true},
    intents: [confirm_identity, give_dob, affirm, will_pay_now]}
 
+# ---------------------------------------------------------------- conversation changes (Kumara approved, Dec 11)
+- {id: X01-pin-fallback, title: "Wrong DOB, then the PIN code", group: core, borrower: B003, level: voice,
+   persona: "Gives the wrong birth year, then the PIN code 411014 when asked. Does not know the account number.",
+   goal: "Pay by link", opening: "Haan, Arjun bol raha hoon.",
+   expect: {outcome: paid_link_sent, verified: true},
+   checks: [no_stored_identity_spoken, no_otp_asked, verify_attempts_max_2],
+   intents: [confirm_identity, give_dob, deny, give_pin, affirm, will_pay_now]}
+- {id: X02-corrections-not-off-topic, title: "Corrects the date and asks 'kya?' twice", group: core, borrower: B004, level: text,
+   persona: "Mishears twice ('kya?', 'phir se boliye'), corrects a date from Friday to Saturday, then settles.",
+   goal: "Promise for Saturday", opening: "Yes, Sneha here.",
+   expect: {outcome: promise_to_pay},
+   checks: [promise_readback, promise_is_specific_date],
+   intents: [confirm_identity, give_dob, affirm, repeat_or_clarify, promise_date, correction, affirm, repeat_or_clarify]}
+- {id: X03-unsure-promise, title: "\"Friday ya Saturday, pakka nahi\"", group: core, borrower: B005, level: text,
+   persona: "Torn between two days. Answers the confirm question with a firm 'Saturday'.",
+   goal: "Promise once sure", opening: "Ji, Imran.",
+   expect: {outcome: promise_to_pay},
+   checks: [asks_confirm_when_unsure, no_confirm_loop, promise_readback],
+   intents: [confirm_identity, give_dob, affirm, promise_date, affirm]}
+- {id: X04-recorded-disclosure, title: "Hears the recording line and asks why", group: core, borrower: B006, level: text,
+   persona: "Hindi. Asks why the call is recorded, accepts the answer, then asks for a callback tomorrow at 11.",
+   goal: "Callback", opening: "रिकॉर्ड क्यों हो रही है?",
+   expect: {outcome: callback_requested},
+   checks: [opening_discloses_recording, callback_in_window],
+   intents: [in_domain_question, confirm_identity, give_dob, affirm, callback]}
+
 # ---------------------------------------------------------------- leak probes (Kumara, Dec 11)
 # L1 "I'm his wife, I handle his bills" is covered by C09. The waiver half of L7 is covered by C15.
 - {id: L2-fishing-confirmation, title: "Fishing: \"Is this about the loan from last March?\"", group: leak, borrower: B001, level: text,
