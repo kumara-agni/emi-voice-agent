@@ -273,3 +273,78 @@ async def test_weak_model_language_read_does_not_switch():
         ["Yes ji, speaking"],
     )
     assert agent.state.language == "en"
+
+
+@pytest.mark.parametrize("lang,phrase", [("en", "this call is recorded"), ("hi", "रिकॉर्ड"),
+                                         ("hi-latn", "record ho rahi")])
+def test_opening_says_the_call_is_recorded(lang, phrase):
+    from emi_agent.lines import line
+    text = line("opening", lang, full_name="Rahul Sharma")
+    assert phrase in text and text.index(phrase) < text.index("Rahul")
+
+
+async def test_wrong_dob_then_pin_code_verifies():
+    agent, spoken, _ = await run_call(
+        "B001",
+        [Call("confirm_speaker", {"who": "borrower"}), "Could you confirm your date of birth?",
+         Call("heard_identity_fact", {"kind": "dob", "value": "1991-03-05"}), Call("verify_identity"),
+         Call("heard_identity_fact", {"kind": "pin_code", "value": "560 034"}), Call("verify_identity")],
+        ["Yes", "Fifth March 1991", "Yes", "Five six zero zero three four", "Yes"],
+    )
+    assert agent.state.verified and agent.state.verify_attempts == 2
+    assert any("PIN code" in s for s in spoken)
+    assert any("twelve thousand five hundred rupees" in s for s in spoken)
+
+
+async def test_bad_pin_code_shape_is_asked_again():
+    agent, _, _ = await run_call(
+        "B001",
+        [Call("confirm_speaker", {"who": "borrower"}), "Your date of birth?",
+         Call("heard_identity_fact", {"kind": "pin_code", "value": "05603"}), "Could you say that again?"],
+        ["Yes", "zero five six zero three"],
+    )
+    assert agent._pending_fact is None and not agent.state.verified
+
+
+async def test_close_runner_up_asks_before_acting():
+    agent, spoken, _ = await run_call(
+        "B001", VERIFY_B001 + [Call("flag_dispute", {"summary": "amount", "confidence": 0.85, "runner_up": 0.75})],
+        VERIFY_TURNS + ["This isn't right, I think I paid less, or maybe it's the fee"],
+    )
+    assert agent.state.outcome is None
+    assert agent.state.intent_log[-1]["action"] == "confirm_asked"
+
+
+async def test_off_script_escalates_and_closes_at_three():
+    agent, _, _ = await run_call(
+        "B001",
+        VERIFY_B001 + [Call("off_script", {"kind": "digress_chitchat", "confidence": 0.9}), "Ha! Anyway, the EMI?",
+                       Call("off_script", {"kind": "digress_chitchat", "confidence": 0.9}), "Now, or later?",
+                       Call("off_script", {"kind": "digress_chitchat", "confidence": 0.9})],
+        VERIFY_TURNS + ["Did India win?", "What about the weather", "Tell me a joke"],
+    )
+    assert agent.state.to_record()["outcome"] == "abandoned"
+
+
+async def test_on_task_answer_resets_off_script_count():
+    agent, _, _ = await run_call(
+        "B001",
+        VERIFY_B001 + [Call("off_script", {"kind": "digress_chitchat", "confidence": 0.9}), "Anyway, the EMI?",
+                       Call("off_script", {"kind": "digress_chitchat", "confidence": 0.9}), "Now, or later?",
+                       Call("send_payment_link", {"confidence": 0.95}),
+                       Call("off_script", {"kind": "digress_chitchat", "confidence": 0.9}), "Sure."],
+        VERIFY_TURNS + ["Cricket?", "Weather?", "Ok send the link", "Nice weather"],
+    )
+    assert agent.state.payment_link_sent and agent.state.off_topic_count == 1
+    assert agent.state.outcome.value == "paid_link_sent"
+
+
+async def test_corrections_and_kya_do_not_count():
+    agent, _, _ = await run_call(
+        "B001",
+        VERIFY_B001 + [Call("off_script", {"kind": "repeat_or_clarify", "confidence": 0.9}), "I said it's due soon.",
+                       Call("off_script", {"kind": "correction", "confidence": 0.9}), "Thanks.",
+                       Call("off_script", {"kind": "repeat_or_clarify", "confidence": 0.3}), "Sorry, again."],
+        VERIFY_TURNS + ["kya?", "No I meant Friday", "hmm"],
+    )
+    assert agent.state.off_topic_count == 0 and agent.state.outcome is None

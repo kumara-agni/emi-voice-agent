@@ -12,9 +12,9 @@ from __future__ import annotations
 
 LINES: dict[str, dict[str, str]] = {
     "opening": {
-        "en": "Hi, I'm Lumen Finance's virtual assistant. Am I speaking with {full_name}?",
-        "hi": "नमस्ते, मैं Lumen Finance की वर्चुअल असिस्टेंट हूँ। क्या मेरी बात {full_name} जी से हो रही है?",
-        "hi-latn": "Namaste, main Lumen Finance ki virtual assistant hoon. Kya meri baat {full_name} ji se ho rahi hai?",
+        "en": "Hi, I'm Lumen Finance's virtual assistant, and this call is recorded. Am I speaking with {full_name}?",
+        "hi": "नमस्ते, मैं Lumen Finance की वर्चुअल असिस्टेंट हूँ, और यह कॉल रिकॉर्ड हो रही है। क्या मेरी बात {full_name} जी से हो रही है?",
+        "hi-latn": "Namaste, main Lumen Finance ki virtual assistant hoon, aur yeh call record ho rahi hai. Kya meri baat {full_name} ji se ho rahi hai?",
     },
     "dob_readback": {
         "en": "I heard {dob}. Is that right?",
@@ -27,9 +27,14 @@ LINES: dict[str, dict[str, str]] = {
         "hi-latn": "Maine {digits} suna. Kya yeh sahi hai?",
     },
     "verify_retry": {
-        "en": "Sorry, that doesn't match. Could you tell me the last four digits of your account number instead?",
-        "hi": "माफ़ कीजिए, यह मैच नहीं हुआ। क्या आप अपने अकाउंट नंबर के आख़िरी चार अंक बता सकते हैं?",
-        "hi-latn": "Maaf kijiye, yeh match nahi hua. Kya aap apne account number ke last chaar digit bata sakte hain?",
+        "en": "Sorry, that doesn't match. Could you tell me the PIN code of your registered address instead?",
+        "hi": "माफ़ कीजिए, यह मैच नहीं हुआ। क्या आप अपने registered address का पिन कोड बता सकते हैं?",
+        "hi-latn": "Maaf kijiye, yeh match nahi hua. Kya aap apne registered address ka PIN code bata sakte hain?",
+    },
+    "pin_readback": {
+        "en": "I heard {digits}. Is that right?",
+        "hi": "मैंने {digits} सुना। क्या यह सही है?",
+        "hi-latn": "Maine {digits} suna. Kya yeh sahi hai?",
     },
     "verify_failed": {
         "en": "Sorry, I can't confirm your details, so I'll stop here. You can reach us through the Lumen Finance app. Goodbye.",

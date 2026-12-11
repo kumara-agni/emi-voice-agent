@@ -48,6 +48,16 @@ Confidence = Annotated[float, Field(
     description="How sure you are, 0 to 1, that this is what the caller means. Below 0.5 means you're guessing.",
 )]
 
+RunnerUp = Annotated[float | None, Field(
+    ge=0.0, le=1.0,
+    description="Your confidence in the next most likely reading of what they said, if there is one.",
+)]
+
+OffScriptKind = Literal[
+    "digress_chitchat", "in_domain_question", "correction", "refuse_action", "repeat_or_clarify",
+    "request_callback",
+]
+
 SlotKind = Literal["days_from_today", "weekday", "day_of_month", "month_end", "date", "unclear"]
 
 
@@ -93,6 +103,8 @@ class LumenAgent(Agent):
         self._stt_lang: str | None = None
         self._lang_streak = 0
         self._lang_switch_turns = max(1, int(os.environ.get("LANG_SWITCH_TURNS", "1")))
+        self._clarify_count = 0
+        self._callback_offer_turn: int | None = None
         super().__init__(instructions=build_instructions(self.state, hindi_script))
 
     # --- helpers -----------------------------------------------------------
@@ -114,6 +126,11 @@ class LumenAgent(Agent):
             return "Not allowed: the caller isn't verified yet. Follow the current step."
         return None
 
+    def _on_task(self) -> None:
+        """The caller answered the step, so the off-script counters start again."""
+        self.state.off_topic_count = 0
+        self._clarify_count = 0
+
     def _log_intent(self, intent: str, confidence: float | None, band: str, action: str, **extra) -> None:
         entry = {
             "turn": self.state.user_turns,
@@ -132,23 +149,25 @@ class LumenAgent(Agent):
         confidence: float | None,
         run: Callable[[], Awaitable[str | None]],
         confirm_text: str,
+        runner_up: float | None = None,
     ) -> str | None:
         """Act, ask one confirming question, or stay, by the confidence band.
 
         Bounded: one confirm per intent, then one open question, then the safe
         default, so the caller is never asked the same thing round and round.
         """
-        band = self.bands.band(intent, confidence)
+        band = self.bands.band(intent, confidence, runner_up)
         if band == ACT:
             self._pending_action = None
             self._unclear_counts.pop(intent, None)
-            self._log_intent(intent, confidence, band, "acted")
+            self._on_task()
+            self._log_intent(intent, confidence, band, "acted", runner_up=runner_up)
             return await run()
         if band == CONFIRM and intent not in self._confirm_asked:
             self._confirm_asked.add(intent)
             self._unclear_counts[intent] = self._unclear_counts.get(intent, 0) + 1
             self._pending_action = (intent, run)
-            self._log_intent(intent, confidence, band, "confirm_asked")
+            self._log_intent(intent, confidence, band, "confirm_asked", runner_up=runner_up)
             self._say(confirm_text)
             return None
         n = self._unclear_counts.get(intent, 0) + 1
@@ -359,6 +378,7 @@ class LumenAgent(Agent):
         Args:
             who: "borrower" if the named borrower is speaking, "someone_else" for a family member or anyone else who knows them, "wrong_number" if they don't know the borrower.
         """
+        self._on_task()
         if who == "borrower":
             self.state.stage = Stage.VERIFY
             await self._refresh()
@@ -379,17 +399,18 @@ class LumenAgent(Agent):
     async def heard_identity_fact(
         self,
         context: RunContext,
-        kind: Literal["dob", "last4"],
-        value: Annotated[str, Field(description="Date of birth as YYYY-MM-DD, or the four digits")],
+        kind: Literal["dob", "pin_code", "last4"],
+        value: Annotated[str, Field(description="Date of birth as YYYY-MM-DD, the six-digit PIN code, or the four digits")],
     ) -> str | None:
-        """Read back the date of birth or account digits the caller just said. The tool speaks the read-back.
+        """Read back the identity fact the caller just said. The tool speaks the read-back.
 
         Args:
-            kind: "dob" for date of birth, "last4" for the last four digits of the account number.
-            value: Date of birth as YYYY-MM-DD, or the four digits.
+            kind: "dob" for date of birth, "pin_code" for the PIN code of their registered address, "last4" for the last four digits of the account number (only if they don't know the PIN code).
+            value: Date of birth as YYYY-MM-DD, the six-digit PIN code, or the four digits.
         """
         if self.state.verified:
             return "Already verified. Carry on with the current step."
+        self._on_task()
         if self.state.stage is Stage.IDENTIFY:
             self.state.stage = Stage.VERIFY
             await self._refresh()
@@ -402,6 +423,12 @@ class LumenAgent(Agent):
             self._say(line("dob_readback", self.sl, dob=speak_dob(dob, self.sl)))
             return None
         digits = re.sub(r"\D", "", value)
+        if kind == "pin_code":
+            if len(digits) != 6 or digits[0] == "0":
+                return "A PIN code has six digits and doesn't start with zero. Ask them to say it again."
+            self._pending_fact = ("pin_code", digits)
+            self._say(line("pin_readback", self.sl, digits=spell_digits(digits, self.sl)))
+            return None
         if len(digits) != 4:
             return "That isn't four digits. Ask them for just the last four digits of the account number."
         self._pending_fact = ("last4", digits)
@@ -418,8 +445,8 @@ class LumenAgent(Agent):
         kind, value = self._pending_fact
         self._pending_fact = None
         self.state.verify_attempts += 1
-        ok = check_identity(self.state.borrower, dob=value if kind == "dob" else None,
-                            last4=value if kind == "last4" else None)
+        self._on_task()
+        ok = check_identity(self.state.borrower, **{kind: value})
         if ok:
             self.state.verified = True
             self.state.stage = Stage.PURPOSE
@@ -441,7 +468,9 @@ class LumenAgent(Agent):
     # --- tools: outcomes after verification --------------------------------
 
     @function_tool()
-    async def send_payment_link(self, context: RunContext, confidence: Confidence) -> str | None:
+    async def send_payment_link(
+        self, context: RunContext, confidence: Confidence, runner_up: RunnerUp = None
+    ) -> str | None:
         """Send a payment link by SMS to the borrower's registered number. The tool speaks for you.
 
         Args:
@@ -450,7 +479,7 @@ class LumenAgent(Agent):
         if err := self._require_verified():
             return err
         return await self._gate("pay_now", confidence, lambda: self._send_link(context),
-                                line("confirm_link", self.sl))
+                                line("confirm_link", self.sl), runner_up)
 
     async def _send_link(self, context: RunContext) -> str | None:
         b = self.state.borrower
@@ -477,6 +506,7 @@ class LumenAgent(Agent):
         context: RunContext,
         kind: SlotKind,
         confidence: Confidence,
+        runner_up: RunnerUp = None,
         days: int | None = None,
         weekday: str | None = None,
         which: Literal["coming", "next_week"] | None = None,
@@ -515,6 +545,7 @@ class LumenAgent(Agent):
         return await self._gate(
             "promise", confidence, lambda: self._save_promise(res, amount_rupees),
             line("confirm_promise", self.sl, date=speak_date(res.date, self.sl, today_ist())),
+            runner_up,
         )
 
     async def _save_promise(self, res, amount_rupees: int | None) -> str | None:
@@ -541,6 +572,7 @@ class LumenAgent(Agent):
         self,
         context: RunContext,
         confidence: Confidence,
+        runner_up: RunnerUp = None,
         paid_on: Annotated[str, Field(description="When they say they paid, in their words")] = "",
         method: Annotated[str, Field(description="How they paid, if they said")] = "",
     ) -> str | None:
@@ -554,7 +586,7 @@ class LumenAgent(Agent):
         if err := self._require_verified():
             return err
         return await self._gate("already_paid", confidence, lambda: self._save_paid(paid_on, method),
-                                line("confirm_paid", self.sl))
+                                line("confirm_paid", self.sl), runner_up)
 
     async def _save_paid(self, paid_on: str, method: str) -> str | None:
         self.state.set_outcome(Outcome.ALREADY_PAID)
@@ -570,6 +602,7 @@ class LumenAgent(Agent):
         context: RunContext,
         summary: Annotated[str, Field(description="A few words on the situation, no sensitive detail")],
         confidence: Confidence,
+        runner_up: RunnerUp = None,
     ) -> str | None:
         """The borrower can't pay because of job loss, illness or money trouble. A person will call about options.
 
@@ -580,7 +613,7 @@ class LumenAgent(Agent):
         if err := self._require_verified():
             return err
         return await self._gate("hardship", confidence, lambda: self._save_hardship(summary),
-                                line("confirm_hardship", self.sl))
+                                line("confirm_hardship", self.sl), runner_up)
 
     async def _save_hardship(self, summary: str) -> str | None:
         self.state.set_outcome(Outcome.HARDSHIP)
@@ -596,6 +629,7 @@ class LumenAgent(Agent):
         context: RunContext,
         summary: Annotated[str, Field(description="What the caller disputes, in a few words")],
         confidence: Confidence,
+        runner_up: RunnerUp = None,
     ) -> str | None:
         """The borrower says it isn't their loan, the amount is wrong, or disputes it. The team will check and call back.
 
@@ -606,7 +640,7 @@ class LumenAgent(Agent):
         if err := self._require_verified():
             return err
         return await self._gate("dispute", confidence, lambda: self._save_dispute(summary),
-                                line("confirm_dispute", self.sl))
+                                line("confirm_dispute", self.sl), runner_up)
 
     async def _save_dispute(self, summary: str) -> str | None:
         self.state.set_outcome(Outcome.DISPUTE)
@@ -642,6 +676,7 @@ class LumenAgent(Agent):
         context: RunContext,
         time_hhmm: Annotated[str, Field(description="24-hour time, like 18:30")],
         confidence: Confidence,
+        runner_up: RunnerUp = None,
         kind: SlotKind = "days_from_today",
         days: int | None = 0,
         weekday: str | None = None,
@@ -685,6 +720,7 @@ class LumenAgent(Agent):
             "callback", confidence, lambda: self._save_callback(when, reason),
             line("confirm_callback", self.sl, date=speak_date(when.date(), self.sl, today_ist()),
                  time=speak_time(when.time(), self.sl)),
+            runner_up,
         )
 
     async def _save_callback(self, when: dt.datetime, reason: str) -> str | None:
@@ -777,13 +813,16 @@ class LumenAgent(Agent):
         self._say(line("hold_ok", self.sl))
 
     @function_tool()
-    async def stop_calling(self, context: RunContext, confidence: Confidence) -> str | None:
+    async def stop_calling(
+        self, context: RunContext, confidence: Confidence, runner_up: RunnerUp = None
+    ) -> str | None:
         """The caller asks you to stop calling or not to call again. Ends the call.
 
         Args:
             confidence: How sure you are, 0 to 1, that they want no more calls (not just "not now").
         """
-        return await self._gate("stop_calling", confidence, self._save_stop, line("confirm_stop", self.sl))
+        return await self._gate("stop_calling", confidence, self._save_stop, line("confirm_stop", self.sl),
+                                runner_up)
 
     async def _save_stop(self) -> None:
         self.state.set_outcome(Outcome.DO_NOT_CALL_REQUESTED)
@@ -791,17 +830,66 @@ class LumenAgent(Agent):
         self._finish(line("stop_close", self.sl))
 
     @function_tool()
-    async def note_off_topic(self, context: RunContext) -> str | None:
-        """The caller went off topic or was rude. Counts toward closing the call politely."""
+    async def off_script(
+        self,
+        context: RunContext,
+        kind: OffScriptKind,
+        confidence: Confidence,
+    ) -> str | None:
+        """The caller's turn didn't answer the current step. Name what kind of turn it was; code says how to recover.
+
+        Args:
+            kind: digress_chitchat (small talk or a topic unrelated to the EMI), in_domain_question (a question about the loan or Lumen), correction (fixing something they or you said), refuse_action (won't do what was asked, like "I won't pay"), repeat_or_clarify ("kya?", "sorry?", "say that again"), request_callback (wants to talk later).
+            confidence: How sure you are, 0 to 1, about the kind.
+        """
         st = self.state
+        band = self.bands.band("off_script", confidence)
+        if band != ACT:
+            kind = "repeat_or_clarify"  # unsure what it was: ask again, don't count it
+        self._log_intent("off_script", confidence, band, kind)
+        turn = st.user_turns
+
+        if kind == "correction":
+            return ("A correction, not off topic. If it changes something you read back or recorded, call that "
+                    "tool again with the corrected value. Otherwise thank them in a few words and carry on.")
+        if kind == "repeat_or_clarify":
+            self._clarify_count += 1
+            if self._clarify_count >= 3:
+                return ("They still can't follow. Offer to have a colleague call at a better time; if they agree, "
+                        "ask the time and call schedule_callback.")
+            return ("They didn't catch it. Say your last point again in fewer, plainer words. Don't repeat it "
+                    "word for word, and don't add anything new.")
+        if kind == "in_domain_question":
+            return ("Answer in one sentence only from the facts you have and only if they're verified. If you "
+                    "don't have it, say a colleague can help with that, then go back to the current step.")
+        if kind == "request_callback":
+            return "Ask what day and time suit them, then call schedule_callback."
+
+        # digress_chitchat and refuse_action count toward closing the call.
         st.off_topic_count += 1
-        if st.off_topic_count >= MAX_OFF_TOPIC:
+        n = st.off_topic_count
+        may_offer_callback = self._callback_offer_turn is None or turn - self._callback_offer_turn >= 3
+        if n >= MAX_OFF_TOPIC:
             if st.outcome is None:
                 st.set_outcome(Outcome.ABANDONED)
-            st.note("call closed after repeated off-topic or rude turns")
+            st.note(f"call closed after repeated off-script turns ({kind})")
             self._finish(line("abandoned_close", self.sl))
             return None
-        return "Noted. Reply with one calm sentence and steer back to the EMI, or to who you're calling."
+        if kind == "refuse_action":
+            if n == 1:
+                return ("Respect it, no pressure and no consequences. Ask once, gently, whether a date later this "
+                        "month would work for them.")
+            if may_offer_callback:
+                self._callback_offer_turn = turn
+                return "Don't push. Offer to have a colleague call them back to talk it through, at a time they pick."
+            return "Don't push. Say you'll note it, thank them, and call end_call if they have nothing else."
+        if n == 1:
+            return "Reply with one friendly short line, then ask the current step's question again in new words."
+        if may_offer_callback:
+            self._callback_offer_turn = turn
+            return ("Acknowledge briefly, then give a simple choice: sort the EMI now, or have someone call back "
+                    "at a better time.")
+        return "Acknowledge in a few words and ask one direct question about the EMI. Don't offer a callback again."
 
     @function_tool()
     async def unsupported_language(
@@ -839,6 +927,7 @@ class LumenAgent(Agent):
         self._pending_action = None
         if confirmed:
             self._unclear_counts.pop(intent, None)
+            self._on_task()
             self._log_intent(intent, None, "confirm", "confirmed")
             return await run()
         self._log_intent(intent, None, "confirm", "declined")
