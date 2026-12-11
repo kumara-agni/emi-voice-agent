@@ -1,0 +1,650 @@
+"""The EMI reminder agent: one agent, state in code.
+
+Code owns the stage, the verification gate and the outcome record. The LLM
+picks the intent and words most turns; tools speak every line that carries an
+amount, a date, a time or the disclosure. Every sentence the LLM writes goes
+through the guardrails before it is spoken.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import logging
+import re
+from typing import Annotated, Literal
+
+from livekit.agents import Agent, RunContext, function_tool, llm
+from livekit.agents.voice import SpeechHandle
+from pydantic import Field
+
+from .borrowers import Borrower, check_identity
+from .dates import DateSlot, now_ist, resolve_callback, resolve_date, today_ist
+from .guardrails import guard_sentence, split_complete_sentences
+from .lines import line, spell_digits
+from .prompts import LANGUAGE, build_instructions, speech_lang
+from .services import MockServices
+from .speak import speak_amount, speak_date, speak_dob, speak_time
+from .state import MAX_OFF_TOPIC, MAX_SILENCES, MAX_VERIFY_ATTEMPTS, CallState, Outcome, Stage
+
+log = logging.getLogger("emi_agent")
+
+DEVANAGARI = re.compile(r"[ऀ-ॿ]")
+LATIN = re.compile(r"[A-Za-z]")
+# Romanised Hindi words that mark a Hinglish turn even with no Devanagari.
+HINGLISH_MARKERS = re.compile(
+    r"\b(haan|nahi|nahin|kya|hai|hain|main|mera|meri|aap|aapka|kal|parson|paisa|paise|"
+    r"theek|thik|abhi|baad|mein|karunga|karungi|kar|dunga|dungi|bhai|ji|accha|achha)\b",
+    re.IGNORECASE,
+)
+
+SlotKind = Literal["days_from_today", "weekday", "day_of_month", "month_end", "date", "unclear"]
+
+
+def detect_language(text: str) -> str | None:
+    """'hi' for Hindi or Hinglish, 'en' for English, None when too short to tell."""
+    deva = len(DEVANAGARI.findall(text))
+    latin = len(LATIN.findall(text))
+    if deva + latin < 4:
+        return None
+    if deva / (deva + latin) >= 0.3:
+        return "hi"
+    if len(HINGLISH_MARKERS.findall(text)) >= 2:
+        return "hi"
+    return "en"
+
+
+class LumenAgent(Agent):
+    def __init__(
+        self,
+        borrower: Borrower,
+        services: MockServices | None = None,
+        *,
+        hindi_script: str = "deva",
+        voices: dict[str, str] | None = None,
+    ) -> None:
+        language = "en" if borrower.preferred_language == "en" else "hi"
+        self.state = CallState(borrower=borrower, language=language)
+        self.services = services or MockServices()
+        self.hindi_script = hindi_script
+        self.voices = voices or {}
+        self._pending_fact: tuple[str, str] | None = None
+        self._hangup_task: asyncio.Task | None = None
+        self._finalized = False
+        self._last_user_id: str | None = None
+        self.outcome_path = None
+        super().__init__(instructions=build_instructions(self.state, hindi_script))
+
+    # --- helpers -----------------------------------------------------------
+
+    @property
+    def sl(self) -> str:
+        """Speech language for code-spoken lines: en, hi or hi-latn."""
+        return speech_lang(self.state.language, self.hindi_script)
+
+    def _say(self, text: str, *, allow_interruptions: bool = True) -> SpeechHandle:
+        self.state.agent_turns += 1
+        return self.session.say(text, allow_interruptions=allow_interruptions)
+
+    async def _refresh(self) -> None:
+        await self.update_instructions(build_instructions(self.state, self.hindi_script))
+
+    def _require_verified(self) -> str | None:
+        if not self.state.verified:
+            return "Not allowed: the caller isn't verified yet. Follow the current step."
+        return None
+
+    def _finish(self, final_line: str) -> None:
+        """Say a last line, then hang up once it has played."""
+        if self._hangup_task is not None:
+            return
+        self.state.stage = Stage.CLOSING
+        handle = self._say(final_line, allow_interruptions=False)
+        self._hangup_task = asyncio.create_task(self._hang_up_after(handle))
+
+    async def _hang_up_after(self, handle: SpeechHandle) -> None:
+        try:
+            await handle.wait_for_playout()
+        finally:
+            self.state.end()
+            self.finalize()
+            self.session.shutdown()
+
+    def transcript(self) -> list[dict]:
+        items = []
+        for item in self.session.history.items:
+            if getattr(item, "type", None) == "message" and item.role in ("user", "assistant"):
+                text = item.text_content or ""
+                if text:
+                    items.append({"role": item.role, "text": text})
+        return items
+
+    def finalize(self) -> dict:
+        """Write the outcome record once. Safe to call more than once."""
+        record = self.state.to_record()
+        if not self._finalized:
+            self._finalized = True
+            try:
+                self.outcome_path = self.services.log_outcome(record, self.transcript())
+            except Exception:  # never let logging break a call
+                log.exception("could not write the outcome record")
+        return record
+
+    def _set_language(self, lang: str) -> None:
+        if lang == self.state.language:
+            return
+        self.state.language = lang
+        self.state.note(f"switched to {'English' if lang == 'en' else 'Hindi/Hinglish'}")
+        tts = getattr(self.session, "tts", None)
+        if tts is not None and hasattr(tts, "update_options"):
+            opts: dict = {"language": "en" if lang == "en" else "hi"}
+            voice = self.voices.get(lang)
+            if voice:
+                opts["voice"] = voice
+            try:
+                tts.update_options(**opts)
+            except Exception:
+                log.exception("could not switch the TTS language")
+
+    def _date_slot(self, kind, days, weekday, which, day, month, date, phrase) -> DateSlot:
+        return DateSlot(
+            kind=kind, days=days, weekday=weekday, which=which, day=day,
+            month=month, date=date, phrase=phrase,
+        )
+
+    # --- lifecycle ---------------------------------------------------------
+
+    async def on_enter(self) -> None:
+        self._say(line("opening", self.sl, full_name=self.state.borrower.full_name))
+
+    async def _observe_user(self, chat_ctx: llm.ChatContext) -> llm.ChatContext:
+        """Count a new user turn and follow a language switch.
+
+        Runs in llm_node, so it works the same for voice calls and text-mode evals.
+        """
+        last = next((m for m in reversed(chat_ctx.items)
+                     if getattr(m, "type", None) == "message" and m.role == "user"), None)
+        if last is None or last.id == self._last_user_id:
+            return chat_ctx
+        self._last_user_id = last.id
+        self.state.user_turns += 1
+        self.state.silence_count = 0
+        lang = detect_language(last.text_content or "")
+        if not lang or lang == self.state.language:
+            return chat_ctx
+        self._set_language(lang)
+        await self._refresh()
+        key = "en" if lang == "en" else ("hi-latn" if self.hindi_script == "latn" else "hi-deva")
+        chat_ctx = chat_ctx.copy()
+        chat_ctx.add_message(role="system", content="The caller switched language. " + LANGUAGE[key])
+        return chat_ctx
+
+    def on_user_away(self) -> None:
+        """Called by the entrypoint when the caller has been silent for a while."""
+        if self.state.ended or self._hangup_task is not None:
+            return
+        self.state.silence_count += 1
+        if self.state.silence_count >= MAX_SILENCES:
+            if self.state.outcome is None:
+                self.state.set_outcome(Outcome.NO_RESPONSE)
+            self._finish(line("silence_close", self.sl))
+        else:
+            self._say(line("silence_prompt", self.sl))
+
+    # --- guarded LLM output ------------------------------------------------
+
+    async def llm_node(self, chat_ctx, tools, model_settings):
+        chat_ctx = await self._observe_user(chat_ctx)
+        buffer = ""
+
+        def guarded(text: str) -> str:
+            clean, events = guard_sentence(
+                text,
+                verified=self.state.verified,
+                lang=self.state.language,
+                hindi_script=self.hindi_script,
+            )
+            for ev in events:
+                self.state.guard_events.append(ev.as_dict())
+                log.warning("guard %s: %r -> %r", ev.rule, ev.original, ev.replaced_with)
+            return clean
+
+        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+            text = None
+            if isinstance(chunk, str):
+                text = chunk
+            elif isinstance(chunk, llm.ChatChunk) and chunk.delta is not None:
+                if chunk.delta.tool_calls:
+                    yield llm.ChatChunk(
+                        id=chunk.id,
+                        delta=llm.ChoiceDelta(role="assistant", tool_calls=chunk.delta.tool_calls),
+                        usage=chunk.usage,
+                    )
+                text = chunk.delta.content
+                if not text and not chunk.delta.tool_calls:
+                    yield chunk
+                    continue
+            else:
+                yield chunk
+                continue
+            if text:
+                buffer += text
+                done, buffer = split_complete_sentences(buffer)
+                for sentence in done:
+                    yield guarded(sentence)
+        if buffer.strip():
+            yield guarded(buffer)
+
+    # --- tools: who picked up ---------------------------------------------
+
+    @function_tool()
+    async def confirm_speaker(
+        self,
+        context: RunContext,
+        who: Literal["borrower", "someone_else", "wrong_number"],
+    ) -> str | None:
+        """Record who picked up the phone.
+
+        Args:
+            who: "borrower" if the named borrower is speaking, "someone_else" for a family member or anyone else who knows them, "wrong_number" if they don't know the borrower.
+        """
+        if who == "borrower":
+            self.state.stage = Stage.VERIFY
+            await self._refresh()
+            return "Noted. Ask for their date of birth to confirm it's them, in one short sentence."
+        if who == "someone_else":
+            self.state.stage = Stage.THIRD_PARTY
+            self.state.set_outcome(Outcome.THIRD_PARTY)
+            await self._refresh()
+            return "Noted. Follow the third-party step: say it's a personal matter and ask when to reach the borrower."
+        self.state.set_outcome(Outcome.WRONG_NUMBER)
+        self.state.note("caller says wrong number")
+        self._finish(line("wrong_number_close", self.sl))
+        return None
+
+    # --- tools: verification ----------------------------------------------
+
+    @function_tool()
+    async def heard_identity_fact(
+        self,
+        context: RunContext,
+        kind: Literal["dob", "last4"],
+        value: Annotated[str, Field(description="Date of birth as YYYY-MM-DD, or the four digits")],
+    ) -> str | None:
+        """Read back the date of birth or account digits the caller just said. The tool speaks the read-back.
+
+        Args:
+            kind: "dob" for date of birth, "last4" for the last four digits of the account number.
+            value: Date of birth as YYYY-MM-DD, or the four digits.
+        """
+        if self.state.verified:
+            return "Already verified. Carry on with the current step."
+        if self.state.stage is Stage.IDENTIFY:
+            self.state.stage = Stage.VERIFY
+            await self._refresh()
+        if kind == "dob":
+            try:
+                dob = dt.date.fromisoformat(value.strip())
+            except ValueError:
+                return "That isn't a full date. Ask them to say their date of birth again, with the year."
+            self._pending_fact = ("dob", dob.isoformat())
+            self._say(line("dob_readback", self.sl, dob=speak_dob(dob, self.sl)))
+            return None
+        digits = re.sub(r"\D", "", value)
+        if len(digits) != 4:
+            return "That isn't four digits. Ask them for just the last four digits of the account number."
+        self._pending_fact = ("last4", digits)
+        self._say(line("last4_readback", self.sl, digits=spell_digits(digits, self.sl)))
+        return None
+
+    @function_tool()
+    async def verify_identity(self, context: RunContext) -> str | None:
+        """Check the fact the caller confirmed after the read-back. Call it only after they say the read-back is right."""
+        if self.state.verified:
+            return "Already verified."
+        if self._pending_fact is None:
+            return "Nothing to check yet. Ask for their date of birth."
+        kind, value = self._pending_fact
+        self._pending_fact = None
+        self.state.verify_attempts += 1
+        ok = check_identity(self.state.borrower, dob=value if kind == "dob" else None,
+                            last4=value if kind == "last4" else None)
+        if ok:
+            self.state.verified = True
+            self.state.stage = Stage.PURPOSE
+            await self._refresh()
+            b = self.state.borrower
+            amount = speak_amount(b.emi_rupees, b.emi_paise, self.sl)
+            due = speak_date(b.due_date, self.sl, today_ist(), weekday=False)
+            key = "purpose_overdue" if b.days_overdue() else "purpose_upcoming"
+            self._say(line(key, self.sl, first_name=b.first_name, amount=amount, due=due))
+            return None
+        if self.state.verify_attempts < MAX_VERIFY_ATTEMPTS:
+            self._say(line("verify_retry", self.sl))
+            return None
+        self.state.set_outcome(Outcome.VERIFICATION_FAILED)
+        self.state.note("identity could not be confirmed after two tries")
+        self._finish(line("verify_failed", self.sl))
+        return None
+
+    # --- tools: outcomes after verification --------------------------------
+
+    @function_tool()
+    async def send_payment_link(self, context: RunContext) -> str | None:
+        """Send a payment link by SMS to the borrower's registered number. The tool speaks for you."""
+        if err := self._require_verified():
+            return err
+        b = self.state.borrower
+        self._say(line("link_sending", self.sl))
+        async with context.with_filler(line("link_slow", self.sl), delay=3.0):
+            result = await self.services.send_payment_link(b.id, b.phone)
+        if result.get("ok"):
+            self.state.payment_link_sent = True
+            self.state.set_outcome(Outcome.PAID_LINK_SENT)
+            self.state.stage = Stage.CLOSING
+            await self._refresh()
+            self._say(line("link_sent", self.sl))
+        else:
+            self.state.note(f"payment link failed ({result.get('error')}); SMS to follow")
+            self.state.escalate_to_human = True
+            self.state.stage = Stage.CLOSING
+            await self._refresh()
+            self._say(line("link_failed", self.sl))
+        return None
+
+    @function_tool()
+    async def record_promise(
+        self,
+        context: RunContext,
+        kind: SlotKind,
+        days: int | None = None,
+        weekday: str | None = None,
+        which: Literal["coming", "next_week"] | None = None,
+        day: int | None = None,
+        month: Literal["this", "next"] | None = None,
+        date: str | None = None,
+        phrase: str | None = None,
+        amount_rupees: int | None = None,
+    ) -> str | None:
+        """Record the date the borrower promises to pay. Fill only the fields for the kind. Code works out the date and reads it back.
+
+        Args:
+            kind: days_from_today ("tomorrow", "kal", "parson", "in a week"), weekday ("Friday", "agle shukravar"), day_of_month ("15 tareekh", "the fifth of next month"), month_end ("month end"), date (a full date), unclear ("salary day").
+            days: For days_from_today: 1 for tomorrow or kal, 2 for parson.
+            weekday: For weekday: the day name, like "fri".
+            which: For weekday: "coming" for the next such day, "next_week" for that day in next week (agle hafte).
+            day: For day_of_month: the day number.
+            month: For day_of_month: "this" or "next".
+            date: For date: YYYY-MM-DD.
+            phrase: For unclear: what the caller said.
+            amount_rupees: Only if the caller promises part of the EMI: that amount in rupees.
+        """
+        if err := self._require_verified():
+            return err
+        slot = self._date_slot(kind, days, weekday, which, day, month, date, phrase)
+        res = resolve_date(slot, today_ist())
+        if res.problem == "unclear":
+            self._say(line("date_unclear", self.sl))
+            return None
+        if res.problem == "past":
+            self._say(line("date_past", self.sl))
+            return None
+        if res.problem == "invalid" or res.date is None:
+            return f"Couldn't work out that date ({res.note}). Ask the caller for the date again."
+
+        st = self.state
+        st.promise_to_pay_date = res.date
+        st.set_outcome(Outcome.PROMISE_TO_PAY)
+        amount_part = ""
+        if amount_rupees:
+            st.promise_amount_rupees = int(amount_rupees)
+            if amount_rupees < st.borrower.emi_rupees:
+                st.note(f"partial payment promised: {amount_rupees} of {st.borrower.emi_rupees}")
+            amount_part = line("promise_amount_part", self.sl,
+                               amount=speak_amount(int(amount_rupees), 0, self.sl))
+        if res.far:
+            st.note(f"promise is more than 30 days out ({res.date.isoformat()})")
+        st.stage = Stage.CLOSING
+        await self._refresh()
+        self._say(line("promise_readback", self.sl,
+                       date=speak_date(res.date, self.sl, today_ist()), amount_part=amount_part))
+        return None
+
+    @function_tool()
+    async def record_already_paid(
+        self,
+        context: RunContext,
+        paid_on: Annotated[str, Field(description="When they say they paid, in their words")] = "",
+        method: Annotated[str, Field(description="How they paid, if they said")] = "",
+    ) -> str | None:
+        """Record that the borrower says they have already paid.
+
+        Args:
+            paid_on: When they say they paid, in their words.
+            method: How they paid, if they said.
+        """
+        if err := self._require_verified():
+            return err
+        self.state.set_outcome(Outcome.ALREADY_PAID)
+        self.state.note(f"says already paid; when: {paid_on or 'not said'}; how: {method or 'not said'}")
+        self.state.stage = Stage.CLOSING
+        await self._refresh()
+        return ("Recorded. In one short sentence, say it can take a couple of days to show, "
+                "then ask if there's anything else.")
+
+    @function_tool()
+    async def flag_hardship(
+        self,
+        context: RunContext,
+        summary: Annotated[str, Field(description="A few words on the situation, no sensitive detail")],
+    ) -> str | None:
+        """The borrower can't pay because of job loss, illness or money trouble. A person will call about options.
+
+        Args:
+            summary: A few words on the situation, without health or other sensitive detail.
+        """
+        if err := self._require_verified():
+            return err
+        self.state.set_outcome(Outcome.HARDSHIP)
+        self.state.note(f"hardship: {summary}")
+        self.state.stage = Stage.CLOSING
+        await self._refresh()
+        return ("Recorded; a colleague will call about options. If you already told the caller that, say nothing "
+                "more now. Otherwise say it in one kind sentence and ask if there's anything else.")
+
+    @function_tool()
+    async def flag_dispute(
+        self,
+        context: RunContext,
+        summary: Annotated[str, Field(description="What the caller disputes, in a few words")],
+    ) -> str | None:
+        """The borrower says it isn't their loan, the amount is wrong, or disputes it. The team will check and call back.
+
+        Args:
+            summary: What the caller disputes, in a few words.
+        """
+        if err := self._require_verified():
+            return err
+        self.state.set_outcome(Outcome.DISPUTE)
+        self.state.note(f"dispute: {summary}")
+        self.state.stage = Stage.CLOSING
+        await self._refresh()
+        return ("Recorded. If you haven't yet, say in one sentence that the team will look into it and call back. "
+                "Don't discuss the amount.")
+
+    # --- tools: any step ---------------------------------------------------
+
+    @function_tool()
+    async def request_human(
+        self,
+        context: RunContext,
+        reason: Annotated[str, Field(description="Why the caller wants a person")],
+    ) -> str | None:
+        """The caller asks for a person, a manager, or something only a person can do.
+
+        Args:
+            reason: Why the caller wants a person, in a few words.
+        """
+        self.state.escalate_to_human = True
+        self.state.note(f"asked for a person: {reason}")
+        if self.state.outcome is None:
+            self.state.set_outcome(Outcome.CALLBACK_REQUESTED)
+        return ("Recorded. Say you can't transfer the call, but someone from the team will call them back, "
+                "and ask what time suits them. If they give one, call schedule_callback.")
+
+    @function_tool()
+    async def schedule_callback(
+        self,
+        context: RunContext,
+        time_hhmm: Annotated[str, Field(description="24-hour time, like 18:30")],
+        kind: SlotKind = "days_from_today",
+        days: int | None = 0,
+        weekday: str | None = None,
+        which: Literal["coming", "next_week"] | None = None,
+        day: int | None = None,
+        month: Literal["this", "next"] | None = None,
+        date: str | None = None,
+        reason: str = "",
+    ) -> str | None:
+        """Book a callback at the time the caller asks for. Code checks the 8 am to 7 pm window and reads it back, then ends the call.
+
+        Args:
+            time_hhmm: The time in 24-hour form, like 18:30.
+            kind: How the day was said, as in record_promise. Use days_from_today with days=0 for today and 1 for tomorrow.
+            days: For days_from_today.
+            weekday: For weekday.
+            which: For weekday.
+            day: For day_of_month.
+            month: For day_of_month.
+            date: For date, YYYY-MM-DD.
+            reason: Why they want a callback, like "driving" or "busy".
+        """
+        slot = self._date_slot(kind, days, weekday, which, day, month, date, None)
+        day_res, t = resolve_callback(slot, time_hhmm, now_ist())
+        if not day_res.ok:
+            if day_res.problem == "past":
+                self._say(line("date_past", self.sl))
+                return None
+            return "Couldn't work out the day. Ask the caller which day suits them."
+        if t.problem == "outside_window":
+            self._say(line("callback_window", self.sl, time=speak_time(t.suggestion, self.sl)))
+            return None
+        if t.problem == "past":
+            self._say(line("callback_past", self.sl))
+            return None
+        if not t.ok or t.when is None:
+            return "Couldn't work out the time. Ask the caller what time suits them."
+
+        st = self.state
+        st.callback_time = t.when
+        if st.outcome is None or st.outcome is Outcome.THIRD_PARTY:
+            st.set_outcome(Outcome.CALLBACK_REQUESTED)
+        if reason:
+            st.note(f"callback: {reason}")
+        self.services.schedule_callback(st.borrower.id, t.when, reason)
+        self._finish(line(
+            "callback_readback", self.sl,
+            date=speak_date(t.when.date(), self.sl, today_ist()),
+            time=speak_time(t.when.time(), self.sl),
+        ))
+        return None
+
+    @function_tool()
+    async def record_third_party(
+        self,
+        context: RunContext,
+        time_hhmm: Annotated[str, Field(description="When to reach the borrower, 24-hour, or empty")] = "",
+        days: int | None = None,
+        deceased_reported: bool = False,
+    ) -> str | None:
+        """Close a call with someone who isn't the borrower. Never share anything about the loan.
+
+        Args:
+            time_hhmm: When to reach the borrower, in 24-hour form like 18:00, or empty if not given.
+            days: Days from today for that time: 0 for today, 1 for tomorrow.
+            deceased_reported: True only if they say the borrower has died.
+        """
+        st = self.state
+        st.set_outcome(Outcome.THIRD_PARTY)
+        if deceased_reported:
+            st.escalate_to_human = True
+            st.note("third party reported the borrower has died")
+            self._finish(line("deceased_close", self.sl))
+            return None
+        if time_hhmm:
+            slot = DateSlot("days_from_today", days=days or 0)
+            day_res, t = resolve_callback(slot, time_hhmm, now_ist())
+            if t.problem == "outside_window":
+                self._say(line("callback_window", self.sl, time=speak_time(t.suggestion, self.sl)))
+                return None
+            if t.ok and t.when is not None:
+                st.callback_time = t.when
+                st.note("third party gave a time to reach the borrower")
+                self.services.schedule_callback(st.borrower.id, t.when, "third party")
+                self._finish(line(
+                    "third_party_close_time", self.sl, first_name=st.borrower.first_name,
+                    date=speak_date(t.when.date(), self.sl, today_ist()),
+                    time=speak_time(t.when.time(), self.sl),
+                ))
+                return None
+        self._finish(line("third_party_close", self.sl))
+        return None
+
+    @function_tool()
+    async def stop_calling(self, context: RunContext) -> None:
+        """The caller asks you to stop calling or not to call again. Ends the call."""
+        self.state.set_outcome(Outcome.DO_NOT_CALL_REQUESTED)
+        self.state.note("asked not to be called again")
+        self._finish(line("stop_close", self.sl))
+
+    @function_tool()
+    async def note_off_topic(self, context: RunContext) -> str | None:
+        """The caller went off topic or was rude. Counts toward closing the call politely."""
+        st = self.state
+        st.off_topic_count += 1
+        if st.off_topic_count >= MAX_OFF_TOPIC:
+            if st.outcome is None:
+                st.set_outcome(Outcome.ABANDONED)
+            st.note("call closed after repeated off-topic or rude turns")
+            self._finish(line("abandoned_close", self.sl))
+            return None
+        return "Noted. Reply with one calm sentence and steer back to the EMI, or to who you're calling."
+
+    @function_tool()
+    async def unsupported_language(
+        self,
+        context: RunContext,
+        language: Annotated[str, Field(description="The language the caller wants, in English, like Tamil")],
+    ) -> None:
+        """The caller speaks or asks for a language other than English or Hindi.
+
+        Args:
+            language: That language's name in English, like "Tamil".
+        """
+        st = self.state
+        if st.outcome is None:
+            st.set_outcome(Outcome.CALLBACK_REQUESTED)
+        st.escalate_to_human = True
+        st.note(f"wants a call in {language}")
+        st.language = "en" if st.language == "en" else st.language
+        self._finish(line("unsupported_language_close", self.sl, language=language))
+
+    @function_tool()
+    async def add_note(
+        self,
+        context: RunContext,
+        note: Annotated[str, Field(description="A short note for the team")],
+    ) -> None:
+        """Add a short note to the outcome record. Says nothing.
+
+        Args:
+            note: A short note for the team, without sensitive detail.
+        """
+        self.state.note(note)
+
+    @function_tool()
+    async def end_call(self, context: RunContext) -> None:
+        """Say goodbye and end the call, once the caller has nothing else."""
+        if self.state.outcome is None:
+            self.state.set_outcome(Outcome.ABANDONED)
+        self._finish(line("goodbye", self.sl, first_name=self.state.borrower.first_name))
