@@ -16,7 +16,7 @@ def test_borrower_from_metadata_or_default():
     assert main.pick_borrower("not json").id == "B001"
 
 
-def test_session_builds_with_keys(monkeypatch):
+async def test_session_builds_with_keys(monkeypatch):
     for k in ("SARVAM_API_KEY", "GOOGLE_API_KEY", "CARTESIA_API_KEY", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"):
         monkeypatch.setenv(k, "test")
     s = main.build_session(None, main.pick_borrower(None))
