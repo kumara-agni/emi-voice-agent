@@ -1,0 +1,27 @@
+[project]
+name = "emi-voice-agent"
+version = "0.1.0"
+description = "Outbound EMI reminder voice agent for Lumen Finance, in English, Hindi and Hinglish"
+requires-python = ">=3.11"
+dependencies = [
+    "livekit-agents[silero,turn-detector,google,cartesia,sarvam]~=1.9",
+    "google-genai>=3.0",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
