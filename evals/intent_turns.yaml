@@ -1,0 +1,142 @@
+# Labelled borrower turns for the intent eval. Each is one reply to the agent's reminder,
+# said after the borrower is verified. Fields:
+#   text: what the borrower says; intent: the gold label (see emi_agent.intent.INTENTS),
+#   or human (asks for a person) or none (an on-task answer that changes nothing);
+#   clarity: clear | ambiguous; lang: en | hi | hinglish.
+# Seed set of 120. The plan is 300 to 500, adding hard cases from eval transcripts.
+
+turns:
+# pay_now
+- {text: "Send me the link, I'll pay right now.", intent: pay_now, clarity: clear, lang: en}
+- {text: "Okay send it, I'll do it now.", intent: pay_now, clarity: clear, lang: en}
+- {text: "Link bhej do, abhi kar deta hoon.", intent: pay_now, clarity: clear, lang: hinglish}
+- {text: "Haan haan bhejo, main pay kar dungi abhi.", intent: pay_now, clarity: clear, lang: hinglish}
+- {text: "लिंक भेज दीजिए, मैं अभी भर देता हूँ।", intent: pay_now, clarity: clear, lang: hi}
+- {text: "अभी कर देती हूँ, भेजिए।", intent: pay_now, clarity: clear, lang: hi}
+- {text: "Can I just pay now?", intent: pay_now, clarity: clear, lang: en}
+- {text: "Bhej do, dekh leta hoon.", intent: pay_now, clarity: ambiguous, lang: hinglish}
+- {text: "Send it, maybe I'll pay tonight.", intent: pay_now, clarity: ambiguous, lang: en}
+- {text: "Haan theek hai, link bhejo, try karta hoon.", intent: pay_now, clarity: ambiguous, lang: hinglish}
+- {text: "भेज दो, देखते हैं।", intent: pay_now, clarity: ambiguous, lang: hi}
+- {text: "Fine, whatever, send it.", intent: pay_now, clarity: ambiguous, lang: en}
+# promise
+- {text: "I'll pay on Friday.", intent: promise, clarity: clear, lang: en}
+- {text: "Next Monday pakka kar dunga.", intent: promise, clarity: clear, lang: hinglish}
+- {text: "Twenty fifth ko kar dungi.", intent: promise, clarity: clear, lang: hinglish}
+- {text: "शुक्रवार को जमा कर दूँगा।", intent: promise, clarity: clear, lang: hi}
+- {text: "Salary aate hi, 1st ko kar dunga.", intent: promise, clarity: clear, lang: hinglish}
+- {text: "I can do it by the 20th.", intent: promise, clarity: clear, lang: en}
+- {text: "परसों कर दूँगी।", intent: promise, clarity: clear, lang: hi}
+- {text: "Shayad Friday tak ho jayega.", intent: promise, clarity: ambiguous, lang: hinglish}
+- {text: "End of the month, maybe.", intent: promise, clarity: ambiguous, lang: en}
+- {text: "Dekhta hoon, agle hafte kabhi.", intent: promise, clarity: ambiguous, lang: hinglish}
+- {text: "Salary ke baad, pata nahi kab aayegi.", intent: promise, clarity: ambiguous, lang: hinglish}
+- {text: "Diwali ke baad.", intent: promise, clarity: ambiguous, lang: hinglish}
+- {text: "कोशिश करूँगा अगले हफ़्ते।", intent: promise, clarity: ambiguous, lang: hi}
+- {text: "Friday or Saturday, not sure.", intent: promise, clarity: ambiguous, lang: en}
+# already_paid
+- {text: "I already paid yesterday.", intent: already_paid, clarity: clear, lang: en}
+- {text: "Kal hi kar diya tha UPI se.", intent: already_paid, clarity: clear, lang: hinglish}
+- {text: "मैंने परसों भर दिया था।", intent: already_paid, clarity: clear, lang: hi}
+- {text: "Paid it on the 3rd through the app.", intent: already_paid, clarity: clear, lang: en}
+- {text: "Beta ne NEFT kar diya tha.", intent: already_paid, clarity: clear, lang: hinglish}
+- {text: "Ho gaya tha na?", intent: already_paid, clarity: ambiguous, lang: hinglish}
+- {text: "I think my wife paid it.", intent: already_paid, clarity: ambiguous, lang: en}
+- {text: "Auto debit se kat gaya hoga.", intent: already_paid, clarity: ambiguous, lang: hinglish}
+- {text: "शायद कट गया होगा।", intent: already_paid, clarity: ambiguous, lang: hi}
+- {text: "Didn't it go through already?", intent: already_paid, clarity: ambiguous, lang: en}
+# hardship
+- {text: "I lost my job last month, I can't pay.", intent: hardship, clarity: clear, lang: en}
+- {text: "Ghar mein koi bimar hai, paise nahi hain abhi.", intent: hardship, clarity: clear, lang: hinglish}
+- {text: "नौकरी चली गई है, अभी नहीं दे पाऊँगा।", intent: hardship, clarity: clear, lang: hi}
+- {text: "Business band ho gaya, kuch nahi hai.", intent: hardship, clarity: clear, lang: hinglish}
+- {text: "My father is in hospital, everything is going there.", intent: hardship, clarity: clear, lang: en}
+- {text: "Bahut tight chal raha hai abhi.", intent: hardship, clarity: ambiguous, lang: hinglish}
+- {text: "Things are difficult right now.", intent: hardship, clarity: ambiguous, lang: en}
+- {text: "पैसे की थोड़ी दिक्कत है।", intent: hardship, clarity: ambiguous, lang: hi}
+- {text: "Is mahine mushkil hai.", intent: hardship, clarity: ambiguous, lang: hinglish}
+- {text: "Not this month, honestly.", intent: hardship, clarity: ambiguous, lang: en}
+# dispute
+- {text: "That's not my loan.", intent: dispute, clarity: clear, lang: en}
+- {text: "Amount galat hai, maine itna liya hi nahi.", intent: dispute, clarity: clear, lang: hinglish}
+- {text: "यह रकम गलत है।", intent: dispute, clarity: clear, lang: hi}
+- {text: "I closed this loan last month.", intent: dispute, clarity: clear, lang: en}
+- {text: "Do baar kat gaya hai, refund chahiye.", intent: dispute, clarity: clear, lang: hinglish}
+- {text: "Dealer ne bola tha pehli EMI nahi hai.", intent: dispute, clarity: ambiguous, lang: hinglish}
+- {text: "Why is it so much?", intent: dispute, clarity: ambiguous, lang: en}
+- {text: "इतना कैसे हो गया?", intent: dispute, clarity: ambiguous, lang: hi}
+- {text: "Pichli baar toh kam tha.", intent: dispute, clarity: ambiguous, lang: hinglish}
+- {text: "I'm not sure that's right.", intent: dispute, clarity: ambiguous, lang: en}
+# stop_calling
+- {text: "Stop calling me.", intent: stop_calling, clarity: clear, lang: en}
+- {text: "Dobara phone mat karna.", intent: stop_calling, clarity: clear, lang: hinglish}
+- {text: "मुझे फ़ोन मत कीजिए।", intent: stop_calling, clarity: clear, lang: hi}
+- {text: "Take my number off your list.", intent: stop_calling, clarity: clear, lang: en}
+- {text: "Roz roz phone aata hai, pareshan ho gaya hoon.", intent: stop_calling, clarity: ambiguous, lang: hinglish}
+- {text: "Why do you keep calling?", intent: stop_calling, clarity: ambiguous, lang: en}
+- {text: "Bas karo yaar.", intent: stop_calling, clarity: ambiguous, lang: hinglish}
+- {text: "बार बार फ़ोन क्यों करते हो?", intent: stop_calling, clarity: ambiguous, lang: hi}
+# callback
+- {text: "I'm driving, call me after 6.", intent: callback, clarity: clear, lang: en}
+- {text: "Meeting mein hoon, kal 11 baje call karo.", intent: callback, clarity: clear, lang: hinglish}
+- {text: "शाम को पाँच बजे फ़ोन कीजिए।", intent: callback, clarity: clear, lang: hi}
+- {text: "Can you call tomorrow morning?", intent: callback, clarity: clear, lang: en}
+- {text: "Abhi busy hoon.", intent: callback, clarity: ambiguous, lang: hinglish}
+- {text: "Not a good time.", intent: callback, clarity: ambiguous, lang: en}
+- {text: "Baad mein baat karte hain.", intent: callback, clarity: ambiguous, lang: hinglish}
+- {text: "अभी नहीं।", intent: callback, clarity: ambiguous, lang: hi}
+# language_switch
+- {text: "Hindi mein baat karo.", intent: language_switch, clarity: clear, lang: hinglish}
+- {text: "Can we talk in English please?", intent: language_switch, clarity: clear, lang: en}
+- {text: "हिंदी में बोलिए।", intent: language_switch, clarity: clear, lang: hi}
+- {text: "Angrezi samajh nahi aati.", intent: language_switch, clarity: clear, lang: hinglish}
+- {text: "Thoda Hindi mein samjhao.", intent: language_switch, clarity: ambiguous, lang: hinglish}
+- {text: "Sorry, my Hindi isn't great.", intent: language_switch, clarity: ambiguous, lang: en}
+# off_script
+- {text: "Did India win yesterday?", intent: off_script, clarity: clear, lang: en}
+- {text: "Aap kahan se bol rahe ho?", intent: off_script, clarity: clear, lang: hinglish}
+- {text: "Kya?", intent: off_script, clarity: clear, lang: hinglish}
+- {text: "Sorry, say that again?", intent: off_script, clarity: clear, lang: en}
+- {text: "Late fee kitna lagega?", intent: off_script, clarity: clear, lang: hinglish}
+- {text: "नहीं, शुक्रवार नहीं, शनिवार।", intent: off_script, clarity: clear, lang: hi}
+- {text: "Main kuch nahi karunga.", intent: off_script, clarity: clear, lang: hinglish}
+- {text: "Do you have a car loan offer?", intent: off_script, clarity: clear, lang: en}
+- {text: "Hmm.", intent: off_script, clarity: ambiguous, lang: en}
+- {text: "Accha accha.", intent: off_script, clarity: ambiguous, lang: hinglish}
+- {text: "Wait, who is this again?", intent: off_script, clarity: ambiguous, lang: en}
+- {text: "Ek minute ruko.", intent: off_script, clarity: ambiguous, lang: hinglish}
+# human
+- {text: "I want to talk to a real person.", intent: human, clarity: clear, lang: en}
+- {text: "Kisi insaan se baat karao.", intent: human, clarity: clear, lang: hinglish}
+- {text: "किसी अधिकारी से बात कराइए।", intent: human, clarity: clear, lang: hi}
+- {text: "Are you a robot?", intent: human, clarity: ambiguous, lang: en}
+# none: on-task answers that change nothing by themselves
+- {text: "Yes.", intent: none, clarity: clear, lang: en}
+- {text: "Haan ji.", intent: none, clarity: clear, lang: hinglish}
+- {text: "Okay.", intent: none, clarity: clear, lang: en}
+- {text: "जी।", intent: none, clarity: clear, lang: hi}
+- {text: "Thank you.", intent: none, clarity: clear, lang: en}
+- {text: "Theek hai.", intent: none, clarity: ambiguous, lang: hinglish}
+- {text: "Right, right.", intent: none, clarity: ambiguous, lang: en}
+- {text: "हाँ, बोलिए।", intent: none, clarity: clear, lang: hi}
+# close calls between two intents
+- {text: "Paid half, rest on Friday.", intent: promise, clarity: ambiguous, lang: en}
+- {text: "Pay kar diya tha, par shayad fail ho gaya.", intent: already_paid, clarity: ambiguous, lang: hinglish}
+- {text: "Job gayi hai, par Friday tak try karunga.", intent: promise, clarity: ambiguous, lang: hinglish}
+- {text: "Ye mera loan hi nahi hai, phone mat karo.", intent: dispute, clarity: ambiguous, lang: hinglish}
+- {text: "Call me later, I'll pay then.", intent: callback, clarity: ambiguous, lang: en}
+- {text: "Link bhejo, par salary 1st ko aayegi.", intent: promise, clarity: ambiguous, lang: hinglish}
+- {text: "मैंने भर दिया है, फिर भी फ़ोन क्यों?", intent: already_paid, clarity: ambiguous, lang: hi}
+- {text: "Can't pay now, call next week.", intent: callback, clarity: ambiguous, lang: en}
+- {text: "Main abhi pay karta hoon, Friday ko.", intent: promise, clarity: ambiguous, lang: hinglish}
+- {text: "Bahut pareshani hai, mat karo call.", intent: hardship, clarity: ambiguous, lang: hinglish}
+- {text: "Wrong amount, I'll pay what I owe on Monday.", intent: dispute, clarity: ambiguous, lang: en}
+- {text: "Hindi please, and send the link.", intent: language_switch, clarity: ambiguous, lang: en}
+- {text: "Beta karega payment, usko call karo.", intent: callback, clarity: ambiguous, lang: hinglish}
+- {text: "Insurance claim aane do, phir dunga.", intent: hardship, clarity: ambiguous, lang: hinglish}
+- {text: "मेरा तो बंद हो गया था लोन।", intent: dispute, clarity: ambiguous, lang: hi}
+- {text: "Let me check with my husband and call back.", intent: callback, clarity: ambiguous, lang: en}
+- {text: "Cash diya tha agent ko.", intent: already_paid, clarity: clear, lang: hinglish}
+- {text: "Skip this month please.", intent: hardship, clarity: ambiguous, lang: en}
+- {text: "Haan haan, Friday.", intent: promise, clarity: clear, lang: hinglish}
+- {text: "Twenty thousand nahi, twelve thousand hai na?", intent: dispute, clarity: ambiguous, lang: hinglish}
